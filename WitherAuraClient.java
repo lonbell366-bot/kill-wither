@@ -21,7 +21,6 @@ import net.minecraft.client.util.InputUtil;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.ItemEnchantmentsComponent;
 import net.minecraft.enchantment.Enchantments;
-import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.mob.WitherSkeletonEntity;
@@ -38,15 +37,11 @@ import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
 import net.minecraft.util.Hand;
-import net.minecraft.util.hit.HitResult;
-import net.minecraft.util.math.Box;
+import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.math.MathHelper;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
 import java.io.*;
-import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.regex.Matcher;
@@ -57,17 +52,15 @@ public class WitherAuraClient implements ClientModInitializer {
     private static KeyBinding keyZ, keyX, keyF9;
     private final Random rng = new Random();
 
-    private boolean enabled = false, zWasDown = false, xWasDown = false, f9WasDown = false, holdingSprint = false, noRenderApplied = false;
-    private int savedViewDist = 8, savedBiomeBlend = 2, pendingSlot = -1, tickCount = 0, hudWidth = 180;
-    private double savedEntityScale = 1.0, pendingPayAmount = 0.0, curRange = 2.95, swayPhase = 0.0;
-    private double totalMoney = 0.0, currentBalance = 0.0, totalPaidMoney = 0.0;
+    private boolean enabled = false, zWasDown = false, xWasDown = false, f9WasDown = false, noRenderApplied = false;
+    private int savedViewDist = 8, savedSimDist = 8, savedBiomeBlend = 2, pendingSlot = -1, tickCount = 0, hudWidth = 180, lastTargetId = -1;
+    private double savedEntityScale = 1.0, savedFovEffect = 1.0, savedDistortion = 1.0;
+    private double pendingPayAmount = 0.0, totalMoney = 0.0, currentBalance = 0.0, totalPaidMoney = 0.0;
     private boolean savedShadows = true, savedBob = true, savedAo = true;
     private String hudL1 = "", hudL2 = "", hudL3 = "", hudL4 = "", hudL5 = "", hudL6 = "";
 
-    private LivingEntity target = null;
-    private Vec3d aimOffset = Vec3d.ZERO;
-    private long sessionStartTime = 0, acquireTime, reactDelay, nextShift, nextAtk, switchTime, lockAtkUntil, sprintResume, nextF12Time = 0;
-    private long scheduledPayTime = 0, lastPayExecTime = 0, lastHitTime = 0, homeJitterMs = 3000;
+    private long sessionStartTime = 0, targetFirstSeenTime = 0, currentReactDelay = 0, nextAtk = 0, switchTime = 0, lockAtkUntil = 0;
+    private long nextF12Time = 0, scheduledPayTime = 0, lastPayExecTime = 0, lastHitTime = 0, homeJitterMs = 3000;
 
     private static final Pattern MONEY_PATTERN = Pattern.compile("\\$\\s*([0-9]+(?:[.,][0-9]+)?)\\s*([kKmMbB]?)");
     private static final Pattern SB_BALANCE_PATTERN = Pattern.compile("(?:^|Money:?\\s*|Balance:?\\s*|\\s)\\$\\s*([0-9]+(?:[.,][0-9]+)?)\\s*([kKmMbB]?)(?:\\b|$)", Pattern.CASE_INSENSITIVE);
@@ -76,7 +69,7 @@ public class WitherAuraClient implements ClientModInitializer {
     public void onInitializeClient() {
         cfg = ModConfig.load();
         resetSessionStats();
-        keyZ = KeyBindingHelper.registerKeyBinding(new KeyBinding("Bật/Tắt WitherAura (Z)", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_Z, "Wither Utility"));
+        keyZ = KeyBindingHelper.registerKeyBinding(new KeyBinding("Bật/Tắt Auto-Click Wither (Z)", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_Z, "Wither Utility"));
         keyX = KeyBindingHelper.registerKeyBinding(new KeyBinding("Đổi Chế Độ Mục Tiêu (X)", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_X, "Wither Utility"));
         keyF9 = KeyBindingHelper.registerKeyBinding(new KeyBinding("Mở Menu Cài Đặt (F9)", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F9, "Wither Utility"));
 
@@ -98,32 +91,43 @@ public class WitherAuraClient implements ClientModInitializer {
         totalPaidMoney = 0.0;
         scheduledPayTime = 0;
         pendingPayAmount = 0.0;
+        lastTargetId = -1;
     }
 
+    // Fix Lag mạnh khi bật No Render: hạ toàn bộ thiết lập đồ họa nặng xuống mức thấp nhất & tự khôi phục khi tắt
     public void syncNoRenderOptions(MinecraftClient mc) {
         if (mc.options == null) return;
         if (cfg.noRender && !noRenderApplied) {
             savedViewDist = mc.options.getViewDistance().getValue();
+            savedSimDist = mc.options.getSimulationDistance().getValue();
             savedEntityScale = mc.options.getEntityDistanceScaling().getValue();
             savedShadows = mc.options.getEntityShadows().getValue();
             savedBob = mc.options.getBobView().getValue();
             savedAo = mc.options.getAo().getValue();
             savedBiomeBlend = mc.options.getBiomeBlendRadius().getValue();
+            savedFovEffect = mc.options.getFovEffectScale().getValue();
+            savedDistortion = mc.options.getDistortionEffectScale().getValue();
 
             mc.options.getViewDistance().setValue(2);
+            mc.options.getSimulationDistance().setValue(5);
             mc.options.getEntityDistanceScaling().setValue(0.5);
             mc.options.getEntityShadows().setValue(false);
             mc.options.getBobView().setValue(false);
             mc.options.getAo().setValue(false);
             mc.options.getBiomeBlendRadius().setValue(0);
+            mc.options.getFovEffectScale().setValue(0.0);
+            mc.options.getDistortionEffectScale().setValue(0.0);
             noRenderApplied = true;
         } else if (!cfg.noRender && noRenderApplied) {
             mc.options.getViewDistance().setValue(savedViewDist);
+            mc.options.getSimulationDistance().setValue(savedSimDist);
             mc.options.getEntityDistanceScaling().setValue(savedEntityScale);
             mc.options.getEntityShadows().setValue(savedShadows);
             mc.options.getBobView().setValue(savedBob);
             mc.options.getAo().setValue(savedAo);
             mc.options.getBiomeBlendRadius().setValue(savedBiomeBlend);
+            mc.options.getFovEffectScale().setValue(savedFovEffect);
+            mc.options.getDistortionEffectScale().setValue(savedDistortion);
             noRenderApplied = false;
         }
     }
@@ -144,7 +148,7 @@ public class WitherAuraClient implements ClientModInitializer {
         if (obj == null) return;
         int checked = 0;
         for (ScoreboardEntry entry : sb.getScoreboardEntries(obj)) {
-            if (++checked > 15) break;
+            if (++checked > 12) break;
             Team team = sb.getScoreHolderTeam(entry.owner());
             String line = Formatting.strip(Team.decorateName(team, entry.name()).getString());
             if (line != null && line.contains("$")) {
@@ -188,7 +192,7 @@ public class WitherAuraClient implements ClientModInitializer {
         hudL2 = "💰 Farm/giờ: $" + formatMoney(perHour) + "/h (Tổng: $" + formatMoney(totalMoney) + ")";
         hudL3 = "💸 Số dư Pay (" + (cfg.autoPay ? "BẬT" : "TẮT") + "): $" + formatMoney(currentBalance) + " / $" + formatMoney(cfg.payTrigger);
         hudL4 = "✅ Đã Pay: $" + formatMoney(totalPaidMoney) + " -> " + (cfg.payTarget.isBlank() ? "Chưa đặt" : cfg.payTarget);
-        hudL5 = "⚔ KillAura: " + (enabled ? "BẬT" : "TẮT") + (cfg.onlyWither ? " [Wither]" : " [Mọi Quái]") + " | [F9] Menu";
+        hudL5 = "⚔ AutoClick: " + (enabled ? "BẬT" : "TẮT") + (cfg.onlyWither ? " [Chỉ Wither]" : " [Mọi Quái]") + " | [F9] Menu";
 
         long idleMs = now - lastHitTime;
         long targetMs = Math.max(1, cfg.autoHomeMinutes) * 60_000L;
@@ -210,7 +214,7 @@ public class WitherAuraClient implements ClientModInitializer {
         if (cfg.noRender && mc.currentScreen == null) {
             int sw = ctx.getScaledWindowWidth(), sh = ctx.getScaledWindowHeight();
             ctx.fill(0, 0, sw, sh, 0xFF05070B);
-            ctx.drawTextWithShadow(mc.textRenderer, "⚡ NO RENDER ULTRA FPS MODE (F9 để tắt) ⚡", sw / 2 - 110, sh / 2 - 6, 0x00E5FF);
+            ctx.drawTextWithShadow(mc.textRenderer, "⚡ NO RENDER ULTRA FPS (F9 để tắt) ⚡", sw / 2 - 96, sh / 2 - 6, 0x00E5FF);
         }
 
         if (!cfg.showHud || hudL1.isEmpty()) return;
@@ -230,8 +234,8 @@ public class WitherAuraClient implements ClientModInitializer {
         long win = mc.getWindow().getHandle(), now = System.currentTimeMillis();
 
         syncNoRenderOptions(mc);
-        if (++tickCount % 10 == 0) updateHudCache(mc);
-        if (tickCount % 40 == 0) updateBalanceFromScoreboard(mc);
+        if (++tickCount % 20 == 0) updateHudCache(mc);
+        if (tickCount % 60 == 0) updateBalanceFromScoreboard(mc);
 
         if (nextF12Time == 0) nextF12Time = now + gauss(300000, 320000);
         else if (now >= nextF12Time) {
@@ -254,57 +258,67 @@ public class WitherAuraClient implements ClientModInitializer {
         if (tF9) { mc.setScreen(new WitherSettingsScreen(this)); return; }
         if (tZ) {
             enabled = !enabled;
-            target = null;
+            lastTargetId = -1;
             lastHitTime = now;
             homeJitterMs = gauss(1000, 12000);
             updateHudCache(mc);
-            msg(p, enabled ? "[WitherAura] ĐÃ BẬT (Z)" : "[WitherAura] ĐÃ TẮT (Z)", enabled ? Formatting.GREEN : Formatting.RED);
+            msg(p, enabled ? "[WitherAura] ĐÃ BẬT Auto-Click (Z)" : "[WitherAura] ĐÃ TẮT (Z)", enabled ? Formatting.GREEN : Formatting.RED);
         }
-        if (tX) { cfg.onlyWither = !cfg.onlyWither; cfg.save(); target = null; updateHudCache(mc); msg(p, "[WitherAura] Chế độ: " + (cfg.onlyWither ? "CHỈ WITHER" : "MỌI QUÁI"), Formatting.GOLD); }
+        if (tX) {
+            cfg.onlyWither = !cfg.onlyWither;
+            cfg.save();
+            lastTargetId = -1;
+            updateHudCache(mc);
+            msg(p, "[WitherAura] Chế độ: " + (cfg.onlyWither ? "CHỈ WITHER" : "MỌI QUÁI"), Formatting.GOLD);
+        }
 
         handleAutoPay(mc, p, now);
         if (!enabled) return;
-        if (holdingSprint && now >= sprintResume) { holdingSprint = false; if (mc.options.forwardKey.isPressed()) p.setSprinting(true); }
-        if (p.getHealth() <= cfg.minHealth || (cfg.panicPlayer && hasNearPlayer(mc, p))) { enabled = false; target = null; msg(p, "[WitherAura] Tự ngắt an toàn!", Formatting.RED); return; }
+
+        if (p.getHealth() <= cfg.minHealth || (cfg.panicPlayer && hasNearPlayer(mc, p))) {
+            enabled = false;
+            msg(p, "[WitherAura] Tự ngắt an toàn!", Formatting.RED);
+            return;
+        }
         if (mc.currentScreen != null) return;
 
-        // Kiểm tra nếu đứng xa không chém được quái quá 10 phút -> Tự động /home 1 về chỗ farm
         handleAutoHome(p, now);
 
-        if (isEatingOrHoldingFood(mc, p)) { pendingSlot = -1; return; }
-
-        applyHumanBreathingSway(mc, p);
-        if (cfg.autoSword && !isHoldingSword(p)) { autoSwitchSword(p, now); return; }
-
-        if (target == null || !target.isAlive() || target.isRemoved() || p.squaredDistanceTo(target) > (curRange + 0.5) * (curRange + 0.5)) {
-            LivingEntity best = findTargetFast(mc, p);
-            if (best == null) { target = null; return; }
-            target = best;
-            acquireTime = now;
-            reactDelay = gauss(cfg.minReactMs, cfg.maxReactMs);
-            curRange = cfg.minRange + rng.nextDouble() * (cfg.maxRange - cfg.minRange);
-            shiftAim(now);
+        // Nhường quyền cho Auto Eat: đang cầm đồ ăn hoặc đang nhai thì dừng chém
+        if (isEatingOrHoldingFood(mc, p)) {
+            pendingSlot = -1;
+            return;
         }
 
-        if (now >= nextShift) shiftAim(now);
-        Vec3d visPt = getVisiblePointFast(mc, p, target);
-        if (visPt == null) { target = null; return; }
+        // Ăn xong tự chuyển về ô cầm kiếm Looting
+        if (cfg.autoSword && !isHoldingSword(p)) {
+            autoSwitchSword(p, now);
+            return;
+        }
         if (cfg.autoSword) autoSwitchSword(p, now);
         if (isBroken(p.getMainHandStack())) return;
 
-        rotateMinimalHuman(mc, p, target, visPt.add(aimOffset));
-        if (now - acquireTime < reactDelay || now < lockAtkUntil || now < nextAtk) return;
-        if (p.getAttackCooldownProgress(0.5f) < 1.0f) return;
-
-        Vec3d eye = p.getEyePos();
-        if (target.getBoundingBox().expand(0.12).raycast(eye, eye.add(p.getRotationVec(1.0f).multiply(curRange + 0.25))).isEmpty()) return;
-
-        mc.interactionManager.attackEntity(p, target);
-        p.swingHand(Hand.MAIN_HAND);
-        lastHitTime = now; // Đã chém trúng -> Reset bộ đếm đứng xa về 0
-
-        if (cfg.sprintReset && p.isSprinting() && rng.nextDouble() < 0.60) { p.setSprinting(false); holdingSprint = true; sprintResume = now + gauss(45, 115); }
-        nextAtk = now + gauss(cfg.minAttackJitterMs, cfg.maxAttackJitterMs);
+        // CHẾ ĐỘ AUTO-CLICK ĐỨNG YÊN 100%: Không xoay mặt, không di chuyển, chỉ chém khi có Wither ngay trước tâm
+        if (mc.crosshairTarget instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity le && le.isAlive() && !le.isRemoved()) {
+            boolean validMob = cfg.onlyWither ? (le instanceof WitherSkeletonEntity) : (le instanceof HostileEntity && !(le instanceof PlayerEntity));
+            if (validMob) {
+                if (le.getId() != lastTargetId) {
+                    lastTargetId = le.getId();
+                    targetFirstSeenTime = now;
+                    currentReactDelay = gauss(cfg.minReactMs, cfg.maxReactMs);
+                }
+                if (now - targetFirstSeenTime >= currentReactDelay && now >= lockAtkUntil && now >= nextAtk && p.getAttackCooldownProgress(0.5f) >= 1.0f) {
+                    mc.interactionManager.attackEntity(p, le);
+                    p.swingHand(Hand.MAIN_HAND);
+                    lastHitTime = now;
+                    long jitter = gauss(cfg.minAttackJitterMs, cfg.maxAttackJitterMs);
+                    if (rng.nextDouble() < 0.08) jitter += gauss(40, 130);
+                    nextAtk = now + jitter;
+                }
+                return;
+            }
+        }
+        lastTargetId = -1;
     }
 
     private void handleAutoHome(ClientPlayerEntity p, long now) {
@@ -320,34 +334,8 @@ public class WitherAuraClient implements ClientModInitializer {
             lastHitTime = now;
             homeJitterMs = gauss(1000, 12000);
             lockAtkUntil = now + gauss(600, 1400);
-            target = null;
+            lastTargetId = -1;
         }
-    }
-
-    private LivingEntity findTargetFast(MinecraftClient mc, ClientPlayerEntity p) {
-        Box box = p.getBoundingBox().expand(curRange + 0.4);
-        List<LivingEntity> list = mc.world.getEntitiesByClass(LivingEntity.class, box,
-                le -> le != p && le.isAlive() && !le.isRemoved() && (cfg.onlyWither ? le instanceof WitherSkeletonEntity : (le instanceof HostileEntity && !(le instanceof PlayerEntity))));
-        LivingEntity best = null;
-        double bestVal = Double.MAX_VALUE;
-        boolean byHealth = "HEALTH".equalsIgnoreCase(cfg.priority);
-        for (LivingEntity le : list) {
-            if (angleTo(p, le.getBoundingBox().getCenter())[0] > cfg.fov * 0.5f) continue;
-            if (getVisiblePointFast(mc, p, le) == null) continue;
-            double val = byHealth ? le.getHealth() : p.squaredDistanceTo(le);
-            if (val < bestVal) { bestVal = val; best = le; }
-        }
-        return best;
-    }
-
-    private Vec3d getVisiblePointFast(MinecraftClient mc, ClientPlayerEntity p, Entity e) {
-        Box b = e.getBoundingBox();
-        Vec3d center = b.getCenter();
-        if (p.canSee(e)) return center;
-        Vec3d eye = p.getEyePos();
-        Vec3d feet = new Vec3d(center.x, b.minY + b.getLengthY() * 0.3, center.z);
-        if (mc.world.raycast(new RaycastContext(eye, feet, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p)).getType() == HitResult.Type.MISS) return feet;
-        return null;
     }
 
     private void handleAutoPay(MinecraftClient mc, ClientPlayerEntity p, long now) {
@@ -393,37 +381,6 @@ public class WitherAuraClient implements ClientModInitializer {
         return s.getItem() instanceof SwordItem || s.isIn(ItemTags.SWORDS);
     }
 
-    private void rotateMinimalHuman(MinecraftClient mc, ClientPlayerEntity p, LivingEntity e, Vec3d pt) {
-        Vec3d eye = p.getEyePos();
-        if (e.getBoundingBox().contract(0.06).raycast(eye, eye.add(p.getRotationVec(1.0f).multiply(curRange + 0.2))).isPresent()) return;
-        float[] ang = angleTo(p, pt);
-        float yStep = cfg.minYaw + rng.nextFloat() * (cfg.maxYaw - cfg.minYaw), pStep = cfg.minPitch + rng.nextFloat() * (cfg.maxPitch - cfg.minPitch);
-        float dYaw = MathHelper.clamp(ang[2] * (0.45f + rng.nextFloat() * 0.25f), -yStep, yStep) + (float) (rng.nextGaussian() * 0.15f);
-        float dPitch = MathHelper.clamp(ang[3] * (0.40f + rng.nextFloat() * 0.22f), -pStep, pStep) + (float) (rng.nextGaussian() * 0.12f);
-        applyGcdRotation(mc, p, dYaw, dPitch);
-    }
-
-    private void applyHumanBreathingSway(MinecraftClient mc, ClientPlayerEntity p) {
-        swayPhase += 0.09 + rng.nextDouble() * 0.07;
-        if (rng.nextDouble() < 0.35) {
-            applyGcdRotation(mc, p, (float) (Math.sin(swayPhase) * 0.07 + rng.nextGaussian() * 0.09), (float) (Math.cos(swayPhase * 0.8) * 0.05 + rng.nextGaussian() * 0.07));
-        }
-    }
-
-    private void applyGcdRotation(MinecraftClient mc, ClientPlayerEntity p, float dYaw, float dPitch) {
-        double f = mc.options.getMouseSensitivity().getValue() * 0.6 + 0.2;
-        float gcd = (float) (f * f * f * 1.2);
-        p.setYaw(p.getYaw() + dYaw - (dYaw % gcd));
-        p.setPitch(MathHelper.clamp(p.getPitch() + dPitch - (dPitch % gcd), -89.9f, 89.9f));
-                             }
-        private float[] angleTo(ClientPlayerEntity p, Vec3d pt) {
-        Vec3d d = pt.subtract(p.getEyePos());
-        float tYaw = (float) (MathHelper.atan2(d.z, d.x) * (180.0 / Math.PI)) - 90.0f;
-        float tPitch = (float) (-(MathHelper.atan2(d.y, Math.sqrt(d.x * d.x + d.z * d.z)) * (180.0 / Math.PI)));
-        float dy = MathHelper.wrapDegrees(tYaw - p.getYaw()), dp = MathHelper.wrapDegrees(tPitch - p.getPitch());
-        return new float[]{Math.abs(dy), Math.abs(dp), dy, dp};
-    }
-
     private void autoSwitchSword(ClientPlayerEntity p, long now) {
         int best = -1; double bestScore = -1;
         for (int i = 0; i < 9; i++) {
@@ -443,11 +400,6 @@ public class WitherAuraClient implements ClientModInitializer {
     private boolean isBroken(ItemStack s) { return s.isDamageable() && (s.getMaxDamage() - s.getDamage()) <= cfg.minDurability; }
     private boolean hasNearPlayer(MinecraftClient mc, ClientPlayerEntity self) {
         return mc.world.getPlayers().stream().anyMatch(o -> o != self && o.isAlive() && !o.isSpectator() && !o.isInvisible() && self.squaredDistanceTo(o) <= cfg.panicRadius * cfg.panicRadius);
-    }
-    private void shiftAim(long now) {
-        double r = cfg.aimOffset;
-        aimOffset = new Vec3d(rng.nextGaussian() * r * 0.45, rng.nextGaussian() * r * 0.35, rng.nextGaussian() * r * 0.45);
-        nextShift = now + gauss(140, 420);
     }
     private int gauss(int min, int max) { return min >= max ? min : MathHelper.clamp((int) Math.round((min + max) / 2.0 + rng.nextGaussian() * ((max - min) / 3.8)), min, max); }
     private static String formatDuration(long ms) { long s = ms / 1000; return String.format("%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60); }
@@ -470,9 +422,8 @@ public class WitherAuraClient implements ClientModInitializer {
     }
     private void msg(ClientPlayerEntity p, String t, Formatting c) {
         if (!cfg.silentMode) { p.sendMessage(Text.literal(t).formatted(c), true); p.playSound(SoundEvents.UI_BUTTON_CLICK.value(), 0.5f, 1.2f); }
-    }
-
-    public static class WitherSettingsScreen extends Screen {
+        }
+            public static class WitherSettingsScreen extends Screen {
         private final WitherAuraClient mod;
         private TextFieldWidget targetF, trigF, minF, maxF, homeCmdF, homeMinF;
         protected WitherSettingsScreen(WitherAuraClient mod) { super(Text.literal("Settings")); this.mod = mod; }
@@ -515,7 +466,7 @@ public class WitherAuraClient implements ClientModInitializer {
         }
         private Text txtPay() { return Text.literal("Auto Pay: " + (cfg.autoPay ? "BẬT ✔" : "TẮT ✖")).formatted(cfg.autoPay ? Formatting.GREEN : Formatting.RED); }
         private Text txtFmt() { return Text.literal("Kiểu lệnh: " + (cfg.useShortPayFormat ? "32.5M (Gọn)" : "Số nguyên")).formatted(Formatting.AQUA); }
-        private Text txtAura() { return Text.literal("KillAura (Z): " + (mod.enabled ? "BẬT ✔" : "TẮT ✖")).formatted(mod.enabled ? Formatting.GREEN : Formatting.RED); }
+        private Text txtAura() { return Text.literal("AutoClick (Z): " + (mod.enabled ? "BẬT ✔" : "TẮT ✖")).formatted(mod.enabled ? Formatting.GREEN : Formatting.RED); }
         private Text txtMode() { return Text.literal("Mục tiêu: " + (cfg.onlyWither ? "Chỉ Wither" : "Mọi Quái")).formatted(Formatting.GOLD); }
         private Text txtHud() { return Text.literal("Bảng HUD: " + (cfg.showHud ? "HIỆN ✔" : "ẨN ✖")).formatted(cfg.showHud ? Formatting.GREEN : Formatting.GRAY); }
         private Text txtNoRender() { return Text.literal("No Render: " + (cfg.noRender ? "BẬT ✔" : "TẮT ✖")).formatted(cfg.noRender ? Formatting.LIGHT_PURPLE : Formatting.GRAY); }
@@ -544,7 +495,7 @@ public class WitherAuraClient implements ClientModInitializer {
         @Override public void render(DrawContext ctx, int mx, int my, float d) {
             super.render(ctx, mx, my, d);
             int cx = this.width / 2, cy = this.height / 2, L = cx - 155, R = cx + 5;
-            String title = "⚡ WITHER AURA & AUTO PAY PANEL ⚡";
+            String title = "⚡ WITHER AUTO-CLICK & PAY PANEL ⚡";
             ctx.drawTextWithShadow(this.textRenderer, Text.literal(title).formatted(Formatting.AQUA, Formatting.BOLD), cx - this.textRenderer.getWidth(title) / 2, cy - 113, 0x00E5FF);
             String st = "Số dư: $" + formatMoney(mod.currentBalance) + "/$" + formatMoney(cfg.payTrigger) + " | Đã Pay: $" + formatMoney(mod.totalPaidMoney);
             ctx.drawTextWithShadow(this.textRenderer, Text.literal(st), cx - this.textRenderer.getWidth(st) / 2, cy - 90, 0x69F0AE);
@@ -559,12 +510,12 @@ public class WitherAuraClient implements ClientModInitializer {
 
     public static class ModConfig {
         private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-        private static final File FILE = new File(FabricLoader.getInstance().getConfigDir().toFile(), "wither_aura_v10.json");
-        public boolean onlyWither = true, autoSword = true, sprintReset = true, panicPlayer = false, silentMode = false, showHud = true, autoPay = true, useShortPayFormat = true, noRender = false, autoHome = true;
-        public String payTarget = "", priority = "DISTANCE", homeCmd = "home 1";
-        public double payTrigger = 35e6, payMin = 30e6, payMax = 35e6, minRange = 2.85, maxRange = 3.00, aimOffset = 0.15, panicRadius = 15.0;
-        public float fov = 160.0f, minYaw = 14.0f, maxYaw = 30.0f, minPitch = 10.0f, maxPitch = 22.0f, minHealth = 6.0f;
-        public int minAttackJitterMs = 15, maxAttackJitterMs = 65, minReactMs = 30, maxReactMs = 85, minDurability = 12, autoHomeMinutes = 10;
+        private static final File FILE = new File(FabricLoader.getInstance().getConfigDir().toFile(), "wither_aura_v11.json");
+        public boolean onlyWither = true, autoSword = true, panicPlayer = false, silentMode = false, showHud = true, autoPay = true, useShortPayFormat = true, noRender = false, autoHome = true;
+        public String payTarget = "", homeCmd = "home 1";
+        public double payTrigger = 35e6, payMin = 30e6, payMax = 35e6, panicRadius = 15.0;
+        public float minHealth = 6.0f;
+        public int minAttackJitterMs = 18, maxAttackJitterMs = 70, minReactMs = 25, maxReactMs = 75, minDurability = 12, autoHomeMinutes = 10;
 
         public static ModConfig load() {
             if (FILE.exists()) try (FileReader r = new FileReader(FILE)) { return GSON.fromJson(r, ModConfig.class); } catch (Exception ignored) {}
@@ -572,5 +523,5 @@ public class WitherAuraClient implements ClientModInitializer {
         }
         public void save() { try (FileWriter w = new FileWriter(FILE)) { GSON.toJson(this, w); } catch (Exception ignored) {} }
     }
-    }
-                                         
+                    }
+                    
