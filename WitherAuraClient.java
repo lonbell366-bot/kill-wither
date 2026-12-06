@@ -61,7 +61,7 @@ public class WitherAuraClient implements ClientModInitializer {
     private String hudL1 = "", hudL2 = "", hudL3 = "", hudL4 = "", hudL5 = "", hudL6 = "";
 
     private long sessionStartTime = 0, targetFirstSeenTime = 0, currentReactDelay = 0, nextAtk = 0, switchTime = 0, lockAtkUntil = 0;
-    private long nextF12Time = 0, scheduledPayTime = 0, lastPayExecTime = 0, leftPosTime = 0, lastHomeExecTime = 0, homeJitterMs = 3000;
+    private long nextF12Time = 0, scheduledPayTime = 0, lastPayExecTime = 0, leftPosTime = 0, lastHomeExecTime = 0, currentHomeDelayMs = 600_000L;
 
     private static final Pattern MONEY_PATTERN = Pattern.compile("\\$\\s*([0-9]+(?:[.,][0-9]+)?)\\s*([kKmMbB]?)");
     private static final Pattern SB_BALANCE_PATTERN = Pattern.compile("(?:^|Money:?\\s*|Balance:?\\s*|\\s)\\$\\s*([0-9]+(?:[.,][0-9]+)?)\\s*([kKmMbB]?)(?:\\b|$)", Pattern.CASE_INSENSITIVE);
@@ -74,7 +74,6 @@ public class WitherAuraClient implements ClientModInitializer {
         keyX = KeyBindingHelper.registerKeyBinding(new KeyBinding("Đổi Chế Độ Mục Tiêu (X)", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_X, "Wither Utility"));
         keyF9 = KeyBindingHelper.registerKeyBinding(new KeyBinding("Mở Menu Cài Đặt (F9)", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F9, "Wither Utility"));
 
-        // Bắt lệnh /set trực tiếp trên Client để lưu chính xác vị trí hiện tại
         ClientSendMessageEvents.ALLOW_COMMAND.register(command -> {
             String c = command.trim().toLowerCase(Locale.ROOT);
             if ("set".equals(c) || "/set".equals(c)) {
@@ -97,13 +96,21 @@ public class WitherAuraClient implements ClientModInitializer {
         sessionStartTime = System.currentTimeMillis();
         leftPosTime = 0;
         lastHomeExecTime = 0;
-        homeJitterMs = gauss(1000, 12000);
+        currentHomeDelayMs = rollHomeDelayMs();
         totalMoney = 0.0;
         currentBalance = 0.0;
         totalPaidMoney = 0.0;
         scheduledPayTime = 0;
         pendingPayAmount = 0.0;
         lastTargetId = -1;
+    }
+
+    public long rollHomeDelayMs() {
+        int mn = MathHelper.clamp(Math.min(cfg.autoHomeMinMinutes, cfg.autoHomeMaxMinutes), 1, 1440);
+        int mx = MathHelper.clamp(Math.max(cfg.autoHomeMinMinutes, cfg.autoHomeMaxMinutes), mn, 1440);
+        int minMs = mn * 60_000;
+        int maxMs = (mn == mx) ? (mx * 60_000 + 55_000) : (mx * 60_000);
+        return gauss(minMs, maxMs) + rng.nextInt(1000);
     }
 
     public void syncNoRenderOptions(MinecraftClient mc) {
@@ -205,15 +212,14 @@ public class WitherAuraClient implements ClientModInitializer {
         hudL4 = "✅ Đã Pay: $" + formatMoney(totalPaidMoney) + " -> " + (cfg.payTarget.isBlank() ? "Chưa đặt" : cfg.payTarget);
         hudL5 = "⚔ AutoClick: " + (enabled ? "BẬT" : "TẮT") + (cfg.onlyWither ? " [Chỉ Wither]" : " [Mọi Quái]") + " | [F9] Menu";
 
-        long targetMs = Math.max(1, cfg.autoHomeMinutes) * 60_000L;
         if (!cfg.autoHome) {
             hudL6 = "";
         } else if (!cfg.homePosSet) {
             hudL6 = "📍 Chưa /set vị trí (Gõ /set để lưu)";
         } else if (leftPosTime > 0) {
-            hudL6 = "🏠 Rời vị trí: " + formatDuration(now - leftPosTime) + " / " + formatDuration(targetMs) + " -> /" + cfg.homeCmd;
+            hudL6 = "🏠 Rời vị trí: " + formatDuration(now - leftPosTime) + " / " + formatDuration(currentHomeDelayMs) + " -> /" + cfg.homeCmd;
         } else {
-            hudL6 = "📍 Đúng vị trí /set (Auto /" + cfg.homeCmd + " BẬT)";
+            hudL6 = "📍 Đúng vị trí /set (Random " + cfg.autoHomeMinMinutes + "-" + cfg.autoHomeMaxMinutes + "p)";
         }
 
         hudWidth = Math.max(mc.textRenderer.getWidth(hudL1), Math.max(mc.textRenderer.getWidth(hudL2),
@@ -241,7 +247,7 @@ public class WitherAuraClient implements ClientModInitializer {
         ctx.drawTextWithShadow(mc.textRenderer, hudL4, 11, 42, 0xEA80FC);
         ctx.drawTextWithShadow(mc.textRenderer, hudL5, 11, 53, enabled ? 0x00E5FF : 0xFF5252);
         if (!hudL6.isEmpty()) ctx.drawTextWithShadow(mc.textRenderer, hudL6, 11, 64, leftPosTime > 0 ? 0xFFAB40 : 0x80CBC4);
-            }
+    }
         private void tick(MinecraftClient mc) {
         if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
         ClientPlayerEntity p = mc.player;
@@ -337,13 +343,13 @@ public class WitherAuraClient implements ClientModInitializer {
         cfg.save();
         leftPosTime = 0;
         lastHomeExecTime = 0;
-        homeJitterMs = gauss(1000, 12000);
+        currentHomeDelayMs = rollHomeDelayMs();
         String posStr = String.format(Locale.US, "%.2f, %.2f, %.2f", cfg.homeX, cfg.homeY, cfg.homeZ);
         p.sendMessage(Text.literal("[WitherAura] Đã lưu vị trí (/set): " + posStr).formatted(Formatting.GREEN), false);
         msg(p, "[WitherAura] Đã /set vị trí: " + posStr, Formatting.GREEN);
     }
 
-    // Kiểm tra rời khỏi vị trí /set (lệch quá 0.05 block - kể cả vẫn chung 1 ô block - sau 10p tự /home 1)
+    // Rời khỏi vị trí /set quá 0.05 block -> tự random phút & giây (VD: 8-12p) rồi /home 1
     private void handleAutoHomeByPosition(MinecraftClient mc, ClientPlayerEntity p, long now) {
         if (!cfg.autoHome || !cfg.homePosSet) {
             leftPosTime = 0;
@@ -357,18 +363,20 @@ public class WitherAuraClient implements ClientModInitializer {
         boolean movedAway = (dx * dx + dy * dy + dz * dz) > (0.05 * 0.05);
 
         if (movedAway) {
-            if (leftPosTime == 0) leftPosTime = now;
-            long timeoutMs = Math.max(1, cfg.autoHomeMinutes) * 60_000L + homeJitterMs;
-            if (now - leftPosTime >= timeoutMs && mc.currentScreen == null) {
+            if (leftPosTime == 0) {
+                leftPosTime = now;
+                currentHomeDelayMs = rollHomeDelayMs();
+            }
+            if (now - leftPosTime >= currentHomeDelayMs && mc.currentScreen == null) {
                 String cmd = cfg.homeCmd == null ? "home 1" : cfg.homeCmd.trim();
                 if (cmd.startsWith("/")) cmd = cmd.substring(1).trim();
                 if (!cmd.isEmpty()) {
                     p.networkHandler.sendChatCommand(cmd);
-                    msg(p, "[WitherAura] Rời vị trí /set quá " + cfg.autoHomeMinutes + "p -> /" + cmd, Formatting.AQUA);
+                    msg(p, "[WitherAura] Rời vị trí " + formatDuration(currentHomeDelayMs) + " -> /" + cmd, Formatting.AQUA);
                 }
                 lastHomeExecTime = now;
                 leftPosTime = 0;
-                homeJitterMs = gauss(1000, 12000);
+                currentHomeDelayMs = rollHomeDelayMs();
                 lockAtkUntil = now + gauss(600, 1400);
                 lastTargetId = -1;
             }
@@ -461,8 +469,8 @@ public class WitherAuraClient implements ClientModInitializer {
     }
     private void msg(ClientPlayerEntity p, String t, Formatting c) {
         if (!cfg.silentMode) { p.sendMessage(Text.literal(t).formatted(c), true); p.playSound(SoundEvents.UI_BUTTON_CLICK.value(), 0.5f, 1.2f); }
-    }
-        public static class WitherSettingsScreen extends Screen {
+                }
+                public static class WitherSettingsScreen extends Screen {
         private final WitherAuraClient mod;
         private TextFieldWidget targetF, trigF, minF, maxF, homeCmdF, homeMinF;
         protected WitherSettingsScreen(WitherAuraClient mod) { super(Text.literal("Settings")); this.mod = mod; }
@@ -475,7 +483,7 @@ public class WitherAuraClient implements ClientModInitializer {
             minF = addField(L, cy - 34, formatMoney(cfg.payMin));
             maxF = addField(R, cy - 34, formatMoney(cfg.payMax));
             homeCmdF = addField(L, cy - 2, cfg.homeCmd);
-            homeMinF = addField(R, cy - 2, String.valueOf(cfg.autoHomeMinutes));
+            homeMinF = addField(R, cy - 2, cfg.autoHomeMinMinutes + "-" + cfg.autoHomeMaxMinutes);
 
             this.addDrawableChild(ButtonWidget.builder(txtPay(), b -> { cfg.autoPay = !cfg.autoPay; b.setMessage(txtPay()); }).dimensions(L, cy + 20, 150, 18).build());
             this.addDrawableChild(ButtonWidget.builder(txtFmt(), b -> { cfg.useShortPayFormat = !cfg.useShortPayFormat; b.setMessage(txtFmt()); }).dimensions(R, cy + 20, 150, 18).build());
@@ -521,8 +529,21 @@ public class WitherAuraClient implements ClientModInitializer {
             if (minF != null) cfg.payMin = parseMoneyInput(minF.getText(), cfg.payMin);
             if (maxF != null) cfg.payMax = parseMoneyInput(maxF.getText(), cfg.payMax);
             if (homeCmdF != null && !homeCmdF.getText().isBlank()) cfg.homeCmd = homeCmdF.getText().trim().replaceFirst("^/", "");
-            if (homeMinF != null) {
-                try { cfg.autoHomeMinutes = Math.max(1, Integer.parseInt(homeMinF.getText().trim())); } catch (Exception ignored) {}
+            if (homeMinF != null && !homeMinF.getText().isBlank()) {
+                try {
+                    String[] parts = homeMinF.getText().trim().replaceAll("[^0-9\\-]", "").split("-");
+                    if (parts.length >= 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
+                        int a = MathHelper.clamp(Integer.parseInt(parts[0]), 1, 1440);
+                        int b = MathHelper.clamp(Integer.parseInt(parts[1]), 1, 1440);
+                        cfg.autoHomeMinMinutes = Math.min(a, b);
+                        cfg.autoHomeMaxMinutes = Math.max(a, b);
+                    } else if (parts.length == 1 && !parts[0].isEmpty()) {
+                        int v = MathHelper.clamp(Integer.parseInt(parts[0]), 1, 1440);
+                        cfg.autoHomeMinMinutes = v;
+                        cfg.autoHomeMaxMinutes = v;
+                    }
+                    mod.currentHomeDelayMs = mod.rollHomeDelayMs();
+                } catch (Exception ignored) {}
             }
             cfg.save();
         }
@@ -547,7 +568,7 @@ public class WitherAuraClient implements ClientModInitializer {
             ctx.drawTextWithShadow(this.textRenderer, Text.literal("⬇ Pay Tối Thiểu (VD: 30M):"), L, cy - 45, 0xB0BEC5);
             ctx.drawTextWithShadow(this.textRenderer, Text.literal("⬆ Pay Tối Đa (VD: 35M):"), R, cy - 45, 0xB0BEC5);
             ctx.drawTextWithShadow(this.textRenderer, Text.literal("🏠 Lệnh về chỗ farm:"), L, cy - 13, 0xB0BEC5);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⏳ Rời /set sau (phút):"), R, cy - 13, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⏳ Random /home (VD: 8-12p):"), R, cy - 13, 0xB0BEC5);
         }
     }
 
@@ -558,13 +579,22 @@ public class WitherAuraClient implements ClientModInitializer {
         public String payTarget = "", homeCmd = "home 1";
         public double payTrigger = 35e6, payMin = 30e6, payMax = 35e6, panicRadius = 15.0, homeX = 0.0, homeY = 0.0, homeZ = 0.0;
         public float minHealth = 6.0f;
-        public int minAttackJitterMs = 18, maxAttackJitterMs = 70, minReactMs = 25, maxReactMs = 75, minDurability = 12, autoHomeMinutes = 10;
+        public int minAttackJitterMs = 18, maxAttackJitterMs = 70, minReactMs = 25, maxReactMs = 75, minDurability = 12, autoHomeMinMinutes = 8, autoHomeMaxMinutes = 12;
 
         public static ModConfig load() {
-            if (FILE.exists()) try (FileReader r = new FileReader(FILE)) { return GSON.fromJson(r, ModConfig.class); } catch (Exception ignored) {}
+            if (FILE.exists()) {
+                try (FileReader r = new FileReader(FILE)) {
+                    ModConfig c = GSON.fromJson(r, ModConfig.class);
+                    if (c != null) {
+                        if (c.autoHomeMinMinutes <= 0) c.autoHomeMinMinutes = 8;
+                        if (c.autoHomeMaxMinutes < c.autoHomeMinMinutes) c.autoHomeMaxMinutes = Math.max(12, c.autoHomeMinMinutes);
+                        return c;
+                    }
+                } catch (Exception ignored) {}
+            }
             ModConfig c = new ModConfig(); c.save(); return c;
         }
         public void save() { try (FileWriter w = new FileWriter(FILE)) { GSON.toJson(this, w); } catch (Exception ignored) {} }
     }
-                                  }
-                
+                    }
+        
