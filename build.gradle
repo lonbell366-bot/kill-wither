@@ -1,3 +1,4 @@
+
 plugins {
     id 'fabric-loom' version '1.9-SNAPSHOT'
 }
@@ -25,6 +26,12 @@ fileTree('.').matching {
     exclude '.gradle/**'
 }.each { f ->
     file("${modDir}/WitherAuraClient.java").text = f.text
+}
+
+// Tự động loại bỏ dòng gọi hàm private clearParticles() để tránh lỗi biên dịch
+def targetJava = file("${modDir}/WitherAuraClient.java")
+if (targetJava.exists()) {
+    targetJava.text = targetJava.text.replace('if (mc.particleManager != null) mc.particleManager.clearParticles();', '')
 }
 
 file("${mixinDir}/GameRendererMixin.java").text = '''package com.example.witheraura.mixin;
