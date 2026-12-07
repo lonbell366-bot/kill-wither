@@ -161,6 +161,7 @@ public class WitherAuraClient implements ClientModInitializer {
             mc.options.getMaxFps().setValue(10);
             mc.options.getSoundVolumeOption(SoundCategory.MASTER).setValue(0.0);
             if (mc.particleManager != null) mc.particleManager.clearParticles();
+            
             noRenderApplied = true;
         } else if (!cfg.noRender && noRenderApplied) {
             mc.options.getViewDistance().setValue(savedViewDist);
