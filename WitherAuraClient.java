@@ -9,13 +9,19 @@ import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.DisconnectedScreen;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.TitleScreen;
+import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.network.ServerAddress;
+import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.GraphicsMode;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.RenderTickCounter;
@@ -56,22 +62,23 @@ public class WitherAuraClient implements ClientModInitializer {
     private static KeyBinding keyZ, keyX, keyF9;
     private final Random rng = new Random();
 
-    private boolean enabled = false, zWasDown = false, xWasDown = false, f9WasDown = false, noRenderApplied = false;
+    private boolean enabled = false, zWasDown = false, xWasDown = false, f9WasDown = false, noRenderApplied = false, awaitingPayConfirm = false;
     private int savedViewDist = 8, savedSimDist = 8, savedBiomeBlend = 2, savedMaxFps = 60, pendingSlot = -1, tickCount = 0, hudWidth = 180, lastTargetId = -1;
     private double savedEntityScale = 1.0, savedFovEffect = 1.0, savedDistortion = 1.0, savedGlintSpeed = 0.5, savedGlintStrength = 0.75, savedMasterVol = 1.0;
-    private double pendingPayAmount = 0.0, totalMoney = 0.0, currentBalance = 0.0, totalPaidMoney = 0.0;
+    private double pendingPayAmount = 0.0, totalMoney = 0.0, currentBalance = 0.0, totalPaidMoney = 0.0, balanceBeforePay = 0.0, pendingConfirmPaid = 0.0;
     private boolean savedShadows = true, savedBob = true, savedAo = true;
     private ParticlesMode savedParticles = ParticlesMode.ALL;
     private GraphicsMode savedGraphics = GraphicsMode.FANCY;
     private String hudL1 = "", hudL2 = "", hudL3 = "", hudL4 = "", hudL5 = "", hudL6 = "";
 
+    private ServerInfo lastServer = null;
+    private long disconnectTime = 0, reconnectDelayMs = 300_000L;
     private long sessionStartTime = 0, targetFirstSeenTime = 0, currentReactDelay = 0, nextAtk = 0, switchTime = 0, lockAtkUntil = 0;
-    private long nextF12Time = 0, scheduledPayTime = 0, lastPayExecTime = 0, leftPosTime = 0, lastHomeExecTime = 0, currentHomeDelayMs = 600_000L;
+    private long nextF12Time = 0, scheduledPayTime = 0, lastPayExecTime = 0, payConfirmDeadline = 0, leftPosTime = 0, lastHomeExecTime = 0, currentHomeDelayMs = 600_000L;
 
     private static final Pattern MONEY_PATTERN = Pattern.compile("\\$\\s*([0-9]+(?:[.,][0-9]+)?)\\s*([kKmMbB]?)");
     private static final Pattern SB_BALANCE_PATTERN = Pattern.compile("(?:^|Money:?\\s*|Balance:?\\s*|\\s)\\$\\s*([0-9]+(?:[.,][0-9]+)?)\\s*([kKmMbB]?)(?:\\b|$)", Pattern.CASE_INSENSITIVE);
 
-    // Gọi từ 3 Mixin để tắt hoàn toàn Render Thế Giới 3D, Particles và Âm Thanh
     public static boolean isNoRenderActive() {
         if (cfg == null || !cfg.noRender) return false;
         MinecraftClient mc = MinecraftClient.getInstance();
@@ -96,12 +103,29 @@ public class WitherAuraClient implements ClientModInitializer {
             return true;
         });
 
+        ScreenEvents.AFTER_INIT.register((client, screen, sw, sh) -> {
+            if (screen instanceof DisconnectedScreen) {
+                ScreenEvents.afterRender(screen).register((scr, ctx, mx, my, delta) -> renderReconnectOverlay(client, ctx, scr));
+            }
+        });
+
         ClientPlayConnectionEvents.JOIN.register((h, s, c) -> resetSessionStats());
         ClientPlayConnectionEvents.DISCONNECT.register((h, c) -> resetSessionStats());
         ClientTickEvents.START_CLIENT_TICK.register(this::tick);
         HudRenderCallback.EVENT.register(this::renderHud);
         ClientReceiveMessageEvents.GAME.register((msg, overlay) -> parseMoneyChat(msg.getString()));
         ClientReceiveMessageEvents.CHAT.register((msg, s, sender, p, t) -> parseMoneyChat(msg.getString()));
+    }
+
+    private void renderReconnectOverlay(MinecraftClient mc, DrawContext ctx, Screen scr) {
+        if (!cfg.autoReconnect || lastServer == null || disconnectTime == 0) return;
+        long remain = Math.max(0L, reconnectDelayMs - (System.currentTimeMillis() - disconnectTime));
+        String txt = "🔁 Tự động vô lại [" + lastServer.address + "] sau: " + formatDuration(remain);
+        int w = mc.textRenderer.getWidth(txt) + 16;
+        int x = (scr.width - w) / 2;
+        ctx.fill(x, 10, x + w, 28, 0xDD0D1017);
+        ctx.fill(x, 10, x + w, 12, 0xFF00E5FF);
+        ctx.drawTextWithShadow(mc.textRenderer, txt, x + 8, 16, 0x69F0AE);
     }
 
     public void resetSessionStats() {
@@ -114,6 +138,10 @@ public class WitherAuraClient implements ClientModInitializer {
         totalPaidMoney = 0.0;
         scheduledPayTime = 0;
         pendingPayAmount = 0.0;
+        awaitingPayConfirm = false;
+        balanceBeforePay = 0.0;
+        pendingConfirmPaid = 0.0;
+        payConfirmDeadline = 0;
         lastTargetId = -1;
     }
 
@@ -125,7 +153,6 @@ public class WitherAuraClient implements ClientModInitializer {
         return gauss(minMs, maxMs) + rng.nextInt(1000);
     }
 
-    // Hạ toàn bộ cấu hình đồ họa + khóa 10 FPS để ép CPU VPS xuống mức tối thiểu
     public void syncNoRenderOptions(MinecraftClient mc) {
         if (mc.options == null) return;
         if (cfg.noRender && !noRenderApplied) {
@@ -160,8 +187,6 @@ public class WitherAuraClient implements ClientModInitializer {
             mc.options.getGraphicsMode().setValue(GraphicsMode.FAST);
             mc.options.getMaxFps().setValue(10);
             mc.options.getSoundVolumeOption(SoundCategory.MASTER).setValue(0.0);
-            if (mc.particleManager != null) mc.particleManager.clearParticles();
-            
             noRenderApplied = true;
         } else if (!cfg.noRender && noRenderApplied) {
             mc.options.getViewDistance().setValue(savedViewDist);
@@ -193,7 +218,8 @@ public class WitherAuraClient implements ClientModInitializer {
     }
 
     private void updateBalanceFromScoreboard(MinecraftClient mc) {
-        if (mc.world == null || System.currentTimeMillis() - lastPayExecTime < 4000) return;
+        long now = System.currentTimeMillis();
+        if (mc.world == null || now - lastPayExecTime < 3500) return;
         Scoreboard sb = mc.world.getScoreboard();
         ScoreboardObjective obj = sb.getObjectiveForSlot(ScoreboardDisplaySlot.SIDEBAR);
         if (obj == null) return;
@@ -205,24 +231,69 @@ public class WitherAuraClient implements ClientModInitializer {
             if (line != null && line.contains("$")) {
                 Matcher m = SB_BALANCE_PATTERN.matcher(line.trim());
                 if (m.find()) {
-                    try { currentBalance = extractMoneyValue(m.group(1), m.group(2)); return; } catch (Exception ignored) {}
+                    try {
+                        double newBal = extractMoneyValue(m.group(1), m.group(2));
+                        // Dự phòng: nếu chat xác nhận bị ẩn, kiểm tra số dư thật trên Scoreboard có tụt không
+                        if (awaitingPayConfirm) {
+                            double dropped = balanceBeforePay - newBal;
+                            if (pendingConfirmPaid > 0 && dropped >= pendingConfirmPaid * 0.5) {
+                                totalPaidMoney += pendingConfirmPaid;
+                                awaitingPayConfirm = false;
+                                pendingConfirmPaid = 0.0;
+                            } else if (now >= payConfirmDeadline) {
+                                awaitingPayConfirm = false;
+                                pendingConfirmPaid = 0.0;
+                            }
+                        }
+                        currentBalance = newBal;
+                        return;
+                    } catch (Exception ignored) {}
                 }
             }
         }
     }
 
     private void parseMoneyChat(String raw) {
-        if (raw == null || !raw.contains("$") || raw.contains("[WitherAura]")) return;
+        if (raw == null || raw.contains("[WitherAura]")) return;
         String clean = Formatting.strip(raw);
         if (clean == null) return;
         String low = clean.toLowerCase(Locale.ROOT);
+
+        // Nếu server báo lỗi lệnh /pay -> hủy chờ xác nhận ngay, tuyệt đối không cộng khống
+        if (awaitingPayConfirm && (low.contains("not enough") || low.contains("insufficient") || low.contains("offline")
+                || low.contains("not found") || low.contains("cannot pay") || low.contains("can't pay")
+                || low.contains("wait another") || low.contains("cooldown") || low.contains("failed"))) {
+            awaitingPayConfirm = false;
+            pendingConfirmPaid = 0.0;
+            return;
+        }
+
+        if (!clean.contains("$")) return;
         Matcher m = MONEY_PATTERN.matcher(clean);
         if (!m.find()) return;
         try {
             double v = extractMoneyValue(m.group(1), m.group(2));
             if (v <= 0) return;
+
+            // Chỉ cộng vào "Đã Pay" khi server báo đã chuyển thành công, tính đúng con số thực tế
+            String targetLow = cfg.payTarget == null ? "" : cfg.payTarget.trim().toLowerCase(Locale.ROOT);
+            boolean targetMatch = !targetLow.isEmpty() && low.contains(targetLow) && (low.contains("paid") || low.contains("sent") || low.contains("chuyển"));
+            boolean isOutgoingPay = (low.contains("you paid") || low.contains("you have paid")
+                    || low.contains("you sent") || low.contains("you gave")
+                    || low.contains("đã chuyển") || low.contains("đã gửi") || targetMatch)
+                    && !low.contains("paid you") && !low.contains("sent you");
+            if (isOutgoingPay) {
+                if (awaitingPayConfirm) {
+                    totalPaidMoney += v;
+                    awaitingPayConfirm = false;
+                    pendingConfirmPaid = 0.0;
+                    currentBalance = Math.max(0.0, currentBalance - v);
+                }
+                return;
+            }
+
             if (low.contains("balance") || low.contains("số dư") || low.contains("you have $")) { currentBalance = v; return; }
-            if (low.contains("paid ") || low.contains("sent ") || low.contains("đã chuyển")) return;
+            if (low.contains("paid ") || low.contains("sent ")) return;
             totalMoney += v;
             currentBalance += v;
         } catch (Exception ignored) {}
@@ -274,11 +345,18 @@ public class WitherAuraClient implements ClientModInitializer {
         ctx.drawTextWithShadow(mc.textRenderer, hudL4, 11, 42, 0xEA80FC);
         ctx.drawTextWithShadow(mc.textRenderer, hudL5, 11, 53, enabled ? 0x00E5FF : 0xFF5252);
         if (!hudL6.isEmpty()) ctx.drawTextWithShadow(mc.textRenderer, hudL6, 11, 64, leftPosTime > 0 ? 0xFFAB40 : 0x80CBC4);
-    }
+                                       }
         private void tick(MinecraftClient mc) {
+        long now = System.currentTimeMillis();
+
+        if (mc.getCurrentServerEntry() != null) {
+            lastServer = mc.getCurrentServerEntry();
+        }
+        handleAutoReconnect(mc, now);
+
         if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
         ClientPlayerEntity p = mc.player;
-        long win = mc.getWindow().getHandle(), now = System.currentTimeMillis();
+        long win = mc.getWindow().getHandle();
 
         syncNoRenderOptions(mc);
         if (++tickCount % 20 == 0) updateHudCache(mc);
@@ -362,6 +440,24 @@ public class WitherAuraClient implements ClientModInitializer {
         lastTargetId = -1;
     }
 
+    private void handleAutoReconnect(MinecraftClient mc, long now) {
+        if (!cfg.autoReconnect || lastServer == null || lastServer.address == null || lastServer.address.isBlank()) {
+            disconnectTime = 0;
+            return;
+        }
+        if (mc.currentScreen instanceof DisconnectedScreen) {
+            if (disconnectTime == 0) {
+                disconnectTime = now;
+                reconnectDelayMs = Math.max(1, cfg.reconnectMinutes) * 60_000L + rng.nextInt(10_000);
+            } else if (now - disconnectTime >= reconnectDelayMs) {
+                disconnectTime = 0;
+                ConnectScreen.connect(new TitleScreen(), mc, ServerAddress.parse(lastServer.address), lastServer, false, null);
+            }
+        } else {
+            disconnectTime = 0;
+        }
+    }
+
     public void setHomePosition(ClientPlayerEntity p) {
         cfg.homeX = p.getX();
         cfg.homeY = p.getY();
@@ -405,15 +501,22 @@ public class WitherAuraClient implements ClientModInitializer {
     }
 
     private void handleAutoPay(MinecraftClient mc, ClientPlayerEntity p, long now) {
-        if (!cfg.autoPay || cfg.payTarget == null || cfg.payTarget.trim().isEmpty() || now - lastPayExecTime < 8000) return;
+        if (awaitingPayConfirm && now >= payConfirmDeadline) {
+            awaitingPayConfirm = false;
+            pendingConfirmPaid = 0.0;
+        }
+        if (!cfg.autoPay || cfg.payTarget == null || cfg.payTarget.trim().isEmpty() || now - lastPayExecTime < 15_000L) return;
         if (scheduledPayTime == 0 && currentBalance >= cfg.payTrigger) {
             double minP = Math.min(cfg.payMin, cfg.payMax), maxP = Math.max(cfg.payMin, cfg.payMax);
-            pendingPayAmount = Math.min(minP + rng.nextDouble() * (maxP - minP), currentBalance);
-            scheduledPayTime = now + gauss(1800, 4500);
+            // Chừa vùng đệm nhỏ tránh lỗi thiếu tiền do Scoreboard làm tròn lên
+            double safeCap = currentBalance >= 1e6 ? Math.max(0.0, currentBalance - 150_000.0) : currentBalance * 0.98;
+            pendingPayAmount = Math.min(minP + rng.nextDouble() * (maxP - minP), safeCap);
+            if (pendingPayAmount > 0) scheduledPayTime = now + gauss(1800, 4500);
         }
         if (scheduledPayTime > 0 && now >= scheduledPayTime && mc.currentScreen == null) {
             executePayCommand(p, pendingPayAmount);
-            lastPayExecTime = now; scheduledPayTime = 0; pendingPayAmount = 0.0;
+            scheduledPayTime = 0;
+            pendingPayAmount = 0.0;
             lockAtkUntil = now + gauss(350, 750);
         }
     }
@@ -422,17 +525,24 @@ public class WitherAuraClient implements ClientModInitializer {
         if (cfg.payTarget == null || cfg.payTarget.trim().isEmpty()) { msg(p, "[WitherAura] Chưa nhập tên người nhận (F9)!", Formatting.RED); return; }
         double actualPaid; String amtStr;
         if (cfg.useShortPayFormat && amount >= 1e6) {
-            double m = Math.round((amount / 1e6) * 10.0) / 10.0;
+            double m = Math.floor((amount / 1e6) * 10.0) / 10.0; // Làm tròn xuống để không vượt quá số dư
             actualPaid = m * 1e6;
             amtStr = (m == (long) m) ? String.format(Locale.US, "%dM", (long) m) : String.format(Locale.US, "%.1fM", m);
         } else {
-            long rounded = Math.round(amount); actualPaid = rounded; amtStr = String.valueOf(rounded);
+            long floored = (long) Math.floor(amount); actualPaid = floored; amtStr = String.valueOf(floored);
         }
-        totalPaidMoney += actualPaid;
-        currentBalance = Math.max(0.0, currentBalance - actualPaid);
+        if (actualPaid <= 0) return;
+
+        long now = System.currentTimeMillis();
+        balanceBeforePay = currentBalance;
+        pendingConfirmPaid = actualPaid;
+        awaitingPayConfirm = true;
+        payConfirmDeadline = now + 10_000L;
+        lastPayExecTime = now;
+
         String cmd = "pay " + cfg.payTarget.trim() + " " + amtStr;
         p.networkHandler.sendChatCommand(cmd);
-        msg(p, "[WitherAura] Đã chuyển: /" + cmd + " | Còn lại: $" + formatMoney(currentBalance), Formatting.AQUA);
+        msg(p, "[WitherAura] Đang gửi lệnh: /" + cmd, Formatting.AQUA);
     }
 
     private boolean isEatingOrHoldingFood(MinecraftClient mc, ClientPlayerEntity p) {
@@ -491,50 +601,51 @@ public class WitherAuraClient implements ClientModInitializer {
             p.sendMessage(Text.literal(t).formatted(c), true);
             if (!cfg.noRender) p.playSound(SoundEvents.UI_BUTTON_CLICK.value(), 0.5f, 1.2f);
         }
-    }
+                }
         public static class WitherSettingsScreen extends Screen {
         private final WitherAuraClient mod;
-        private TextFieldWidget targetF, trigF, minF, maxF, homeCmdF, homeMinF;
+        private TextFieldWidget targetF, trigF, minF, maxF, homeCmdF, homeMinF, reconMinF;
         protected WitherSettingsScreen(WitherAuraClient mod) { super(Text.literal("Settings")); this.mod = mod; }
 
         @Override
         protected void init() {
             int cx = this.width / 2, cy = this.height / 2, L = cx - 155, R = cx + 5;
-            targetF = addField(L, cy - 66, cfg.payTarget);
-            trigF = addField(R, cy - 66, formatMoney(cfg.payTrigger));
-            minF = addField(L, cy - 34, formatMoney(cfg.payMin));
-            maxF = addField(R, cy - 34, formatMoney(cfg.payMax));
-            homeCmdF = addField(L, cy - 2, cfg.homeCmd);
-            homeMinF = addField(R, cy - 2, cfg.autoHomeMinMinutes + "-" + cfg.autoHomeMaxMinutes);
+            targetF = addField(L, cy - 72, 150, cfg.payTarget);
+            trigF = addField(R, cy - 72, 150, formatMoney(cfg.payTrigger));
+            minF = addField(L, cy - 43, 150, formatMoney(cfg.payMin));
+            maxF = addField(R, cy - 43, 150, formatMoney(cfg.payMax));
+            homeCmdF = addField(L, cy - 14, 100, cfg.homeCmd);
+            homeMinF = addField(L + 105, cy - 14, 100, cfg.autoHomeMinMinutes + "-" + cfg.autoHomeMaxMinutes);
+            reconMinF = addField(L + 210, cy - 14, 100, String.valueOf(cfg.reconnectMinutes));
 
-            this.addDrawableChild(ButtonWidget.builder(txtPay(), b -> { cfg.autoPay = !cfg.autoPay; b.setMessage(txtPay()); }).dimensions(L, cy + 20, 150, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(txtFmt(), b -> { cfg.useShortPayFormat = !cfg.useShortPayFormat; b.setMessage(txtFmt()); }).dimensions(R, cy + 20, 150, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(txtAura(), b -> { mod.enabled = !mod.enabled; b.setMessage(txtAura()); }).dimensions(L, cy + 41, 150, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(txtMode(), b -> { cfg.onlyWither = !cfg.onlyWither; b.setMessage(txtMode()); }).dimensions(R, cy + 41, 150, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(txtHud(), b -> { cfg.showHud = !cfg.showHud; b.setMessage(txtHud()); }).dimensions(L, cy + 62, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtPay(), b -> { cfg.autoPay = !cfg.autoPay; b.setMessage(txtPay()); }).dimensions(L, cy + 8, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtFmt(), b -> { cfg.useShortPayFormat = !cfg.useShortPayFormat; b.setMessage(txtFmt()); }).dimensions(R, cy + 8, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtAura(), b -> { mod.enabled = !mod.enabled; b.setMessage(txtAura()); }).dimensions(L, cy + 29, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtMode(), b -> { cfg.onlyWither = !cfg.onlyWither; b.setMessage(txtMode()); }).dimensions(R, cy + 29, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtHud(), b -> { cfg.showHud = !cfg.showHud; b.setMessage(txtHud()); }).dimensions(L, cy + 50, 150, 18).build());
             this.addDrawableChild(ButtonWidget.builder(txtNoRender(), b -> {
                 cfg.noRender = !cfg.noRender; cfg.save();
                 mod.syncNoRenderOptions(MinecraftClient.getInstance());
                 b.setMessage(txtNoRender());
-            }).dimensions(R, cy + 62, 150, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(txtHome(), b -> { cfg.autoHome = !cfg.autoHome; b.setMessage(txtHome()); }).dimensions(L, cy + 83, 150, 18).build());
+            }).dimensions(R, cy + 50, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtHome(), b -> { cfg.autoHome = !cfg.autoHome; b.setMessage(txtHome()); }).dimensions(L, cy + 71, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(txtRecon(), b -> { cfg.autoReconnect = !cfg.autoReconnect; b.setMessage(txtRecon()); }).dimensions(R, cy + 71, 150, 18).build());
             this.addDrawableChild(ButtonWidget.builder(Text.literal("📍 Set Vị Trí (/set)").formatted(Formatting.GREEN), b -> {
                 if (this.client != null && this.client.player != null) mod.setHomePosition(this.client.player);
-            }).dimensions(R, cy + 83, 150, 18).build());
-
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("💸 Test Pay").formatted(Formatting.AQUA), b -> {
+            }).dimensions(L, cy + 92, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(Text.literal("💸 Test Pay Ngay").formatted(Formatting.AQUA), b -> {
                 saveInputs();
                 if (this.client != null && this.client.player != null) {
                     double mn = Math.min(cfg.payMin, cfg.payMax), mx = Math.max(cfg.payMin, cfg.payMax);
                     mod.executePayCommand(this.client.player, mn + mod.rng.nextDouble() * (mx - mn));
                 }
-            }).dimensions(L, cy + 104, 100, 20).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("🔄 Reset").formatted(Formatting.YELLOW), b -> mod.resetSessionStats()).dimensions(L + 105, cy + 104, 100, 20).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("✔ LƯU").formatted(Formatting.GREEN, Formatting.BOLD), b -> this.close()).dimensions(L + 210, cy + 104, 100, 20).build());
+            }).dimensions(R, cy + 92, 150, 18).build());
+            this.addDrawableChild(ButtonWidget.builder(Text.literal("🔄 Reset Thống Kê").formatted(Formatting.YELLOW), b -> mod.resetSessionStats()).dimensions(L, cy + 113, 150, 19).build());
+            this.addDrawableChild(ButtonWidget.builder(Text.literal("✔ LƯU & ĐÓNG (ESC)").formatted(Formatting.GREEN, Formatting.BOLD), b -> this.close()).dimensions(R, cy + 113, 150, 19).build());
         }
 
-        private TextFieldWidget addField(int x, int y, String val) {
-            TextFieldWidget f = new TextFieldWidget(this.textRenderer, x, y, 150, 16, Text.empty());
+        private TextFieldWidget addField(int x, int y, int w, String val) {
+            TextFieldWidget f = new TextFieldWidget(this.textRenderer, x, y, w, 16, Text.empty());
             f.setMaxLength(32); f.setText(val); return this.addDrawableChild(f);
         }
         private Text txtPay() { return Text.literal("Auto Pay: " + (cfg.autoPay ? "BẬT ✔" : "TẮT ✖")).formatted(cfg.autoPay ? Formatting.GREEN : Formatting.RED); }
@@ -544,6 +655,7 @@ public class WitherAuraClient implements ClientModInitializer {
         private Text txtHud() { return Text.literal("Bảng HUD: " + (cfg.showHud ? "HIỆN ✔" : "ẨN ✖")).formatted(cfg.showHud ? Formatting.GREEN : Formatting.GRAY); }
         private Text txtNoRender() { return Text.literal("VPS NoRender: " + (cfg.noRender ? "BẬT ✔" : "TẮT ✖")).formatted(cfg.noRender ? Formatting.LIGHT_PURPLE : Formatting.GRAY); }
         private Text txtHome() { return Text.literal("Auto Home: " + (cfg.autoHome ? "BẬT ✔" : "TẮT ✖")).formatted(cfg.autoHome ? Formatting.GREEN : Formatting.RED); }
+        private Text txtRecon() { return Text.literal("Auto Vô Lại: " + (cfg.autoReconnect ? "BẬT ✔" : "TẮT ✖")).formatted(cfg.autoReconnect ? Formatting.GREEN : Formatting.RED); }
 
         private void saveInputs() {
             if (targetF != null) cfg.payTarget = targetF.getText().trim();
@@ -567,41 +679,45 @@ public class WitherAuraClient implements ClientModInitializer {
                     mod.currentHomeDelayMs = mod.rollHomeDelayMs();
                 } catch (Exception ignored) {}
             }
+            if (reconMinF != null && !reconMinF.getText().isBlank()) {
+                try { cfg.reconnectMinutes = MathHelper.clamp(Integer.parseInt(reconMinF.getText().trim().replaceAll("[^0-9]", "")), 1, 120); } catch (Exception ignored) {}
+            }
             cfg.save();
         }
         @Override public void close() { saveInputs(); super.close(); }
         @Override public void renderBackground(DrawContext ctx, int mx, int my, float d) {
             ctx.fill(0, 0, this.width, this.height, cfg.noRender ? 0xFF05070B : 0xA805070B);
-            int cx = this.width / 2, cy = this.height / 2, x1 = cx - 170, y1 = cy - 122, x2 = cx + 170, y2 = cy + 132;
+            int cx = this.width / 2, cy = this.height / 2, x1 = cx - 170, y1 = cy - 124, x2 = cx + 170, y2 = cy + 137;
             ctx.fill(x1 - 2, y1 - 2, x2 + 2, y2 + 2, 0xFF00E5FF);
             ctx.fill(x1, y1, x2, y2, 0xF210141F);
-            ctx.fill(x1, y1, x2, y1 + 26, 0xFF182032);
-            ctx.fill(x1, y1 + 26, x2, y1 + 27, 0xFF00E5FF);
+            ctx.fill(x1, y1, x2, y1 + 24, 0xFF182032);
+            ctx.fill(x1, y1 + 24, x2, y1 + 25, 0xFF00E5FF);
         }
         @Override public void render(DrawContext ctx, int mx, int my, float d) {
             super.render(ctx, mx, my, d);
             int cx = this.width / 2, cy = this.height / 2, L = cx - 155, R = cx + 5;
             String title = "⚡ WITHER AUTO-CLICK & VPS PANEL ⚡";
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal(title).formatted(Formatting.AQUA, Formatting.BOLD), cx - this.textRenderer.getWidth(title) / 2, cy - 113, 0x00E5FF);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal(title).formatted(Formatting.AQUA, Formatting.BOLD), cx - this.textRenderer.getWidth(title) / 2, cy - 116, 0x00E5FF);
             String st = "Số dư: $" + formatMoney(mod.currentBalance) + "/$" + formatMoney(cfg.payTrigger) + " | Đã Pay: $" + formatMoney(mod.totalPaidMoney);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal(st), cx - this.textRenderer.getWidth(st) / 2, cy - 90, 0x69F0AE);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("👤 Tên người nhận (/pay):"), L, cy - 77, 0xB0BEC5);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("🎯 Mốc Số Dư (VD: 35M):"), R, cy - 77, 0xB0BEC5);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⬇ Pay Tối Thiểu (VD: 30M):"), L, cy - 45, 0xB0BEC5);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⬆ Pay Tối Đa (VD: 35M):"), R, cy - 45, 0xB0BEC5);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("🏠 Lệnh về chỗ farm:"), L, cy - 13, 0xB0BEC5);
-            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⏳ Random /home (VD: 8-12p):"), R, cy - 13, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal(st), cx - this.textRenderer.getWidth(st) / 2, cy - 95, 0x69F0AE);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("👤 Tên người nhận (/pay):"), L, cy - 82, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("🎯 Mốc Số Dư (VD: 35M):"), R, cy - 82, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⬇ Pay Tối Thiểu (VD: 30M):"), L, cy - 53, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⬆ Pay Tối Đa (VD: 35M):"), R, cy - 53, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("🏠 Lệnh home:"), L, cy - 24, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("⏳ Home (p):"), L + 105, cy - 24, 0xB0BEC5);
+            ctx.drawTextWithShadow(this.textRenderer, Text.literal("🔁 Vô lại (p):"), L + 210, cy - 24, 0xB0BEC5);
         }
     }
 
     public static class ModConfig {
         private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
         private static final File FILE = new File(FabricLoader.getInstance().getConfigDir().toFile(), "wither_aura_v11.json");
-        public boolean onlyWither = true, autoSword = true, panicPlayer = false, silentMode = false, showHud = true, autoPay = true, useShortPayFormat = true, noRender = false, autoHome = true, homePosSet = false;
+        public boolean onlyWither = true, autoSword = true, panicPlayer = false, silentMode = false, showHud = true, autoPay = true, useShortPayFormat = true, noRender = false, autoHome = true, homePosSet = false, autoReconnect = true;
         public String payTarget = "", homeCmd = "home 1";
         public double payTrigger = 35e6, payMin = 30e6, payMax = 35e6, panicRadius = 15.0, homeX = 0.0, homeY = 0.0, homeZ = 0.0;
         public float minHealth = 6.0f;
-        public int minAttackJitterMs = 18, maxAttackJitterMs = 70, minReactMs = 25, maxReactMs = 75, minDurability = 12, autoHomeMinMinutes = 8, autoHomeMaxMinutes = 12;
+        public int minAttackJitterMs = 18, maxAttackJitterMs = 70, minReactMs = 25, maxReactMs = 75, minDurability = 12, autoHomeMinMinutes = 8, autoHomeMaxMinutes = 12, reconnectMinutes = 5;
 
         public static ModConfig load() {
             if (FILE.exists()) {
@@ -610,6 +726,7 @@ public class WitherAuraClient implements ClientModInitializer {
                     if (c != null) {
                         if (c.autoHomeMinMinutes <= 0) c.autoHomeMinMinutes = 8;
                         if (c.autoHomeMaxMinutes < c.autoHomeMinMinutes) c.autoHomeMaxMinutes = Math.max(12, c.autoHomeMinMinutes);
+                        if (c.reconnectMinutes <= 0) c.reconnectMinutes = 5;
                         return c;
                     }
                 } catch (Exception ignored) {}
@@ -618,5 +735,5 @@ public class WitherAuraClient implements ClientModInitializer {
         }
         public void save() { try (FileWriter w = new FileWriter(FILE)) { GSON.toJson(this, w); } catch (Exception ignored) {} }
     }
-                                  }
-                        
+                }
+                         
