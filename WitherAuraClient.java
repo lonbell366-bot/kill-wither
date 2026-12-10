@@ -153,7 +153,6 @@ public class WitherAuraClient implements ClientModInitializer {
         return gauss(minMs, maxMs) + rng.nextInt(1000);
     }
 
-    // Áp dụng cấu hình tối ưu mượt & mức FPS tùy chỉnh (chỉ chạy khi thay đổi để không gây lag tick)
     public void syncPerformanceOptions(MinecraftClient mc) {
         if (mc.options == null || !optionsDirty) return;
         optionsDirty = false;
@@ -402,12 +401,6 @@ public class WitherAuraClient implements ClientModInitializer {
         handleAutoHomeByPosition(mc, p, now);
 
         if (!enabled) return;
-
-        if (p.getHealth() <= cfg.minHealth || (cfg.panicPlayer && hasNearPlayer(mc, p))) {
-            enabled = false;
-            msg(p, "[WitherAura] Tự ngắt an toàn!", Formatting.RED);
-            return;
-        }
         if (mc.currentScreen != null) return;
 
         if (isEatingOrHoldingFood(mc, p)) {
@@ -576,9 +569,6 @@ public class WitherAuraClient implements ClientModInitializer {
     }
 
     private boolean isBroken(ItemStack s) { return s.isDamageable() && (s.getMaxDamage() - s.getDamage()) <= cfg.minDurability; }
-    private boolean hasNearPlayer(MinecraftClient mc, ClientPlayerEntity self) {
-        return mc.world.getPlayers().stream().anyMatch(o -> o != self && o.isAlive() && !o.isSpectator() && !o.isInvisible() && self.squaredDistanceTo(o) <= cfg.panicRadius * cfg.panicRadius);
-    }
     private int gauss(int min, int max) { return min >= max ? min : MathHelper.clamp((int) Math.round((min + max) / 2.0 + rng.nextGaussian() * ((max - min) / 3.8)), min, max); }
     private static String formatDuration(long ms) { long s = ms / 1000; return String.format("%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60); }
     public static String formatMoney(double v) {
